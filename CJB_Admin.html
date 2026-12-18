@@ -3984,6 +3984,26 @@ async function openInvoiceModal(workOrderId, customerId, invType = 'standard') {
           fillLineItem(name, qty, unitPrice, null);
           regularLines++;
         }
+        if (invType === 'deposit') {
+          // The deposit itself is always a single Stripe line (ignored above on purpose —
+          // worker.js always bills a deposit as one flat charge, never these line items).
+          // But showing the actual estimate's line items here lets Bridgett visually confirm
+          // this draft is tied to the right estimate, and feeds a real total into the EA
+          // cash-flow banner below instead of leaving it at $0.
+          const sqIdForRef = (woForModal?.fields?.['Stripe Quote ID'] || '').trim();
+          if (sqIdForRef) {
+            try {
+              const qr = await fetch(`${PROXY}/quote/${sqIdForRef}`);
+              const qd = await qr.json();
+              if (qr.ok && qd.lines?.length) {
+                for (const l of qd.lines) {
+                  const { name, qty, unitPrice } = unfoldLineItem(l.description, l.quantity, l.unitPrice);
+                  fillLineItem(name, qty, unitPrice, null);
+                }
+              }
+            } catch(e) { /* reference only — non-fatal */ }
+          }
+        }
         if (invType !== 'deposit' && !regularLines) {
           // Draft exists but has no lines — try to pre-fill from the approved Stripe Quote
           const sqIdFallback = (woForModal?.fields?.['Stripe Quote ID'] || '').trim();
