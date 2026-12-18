@@ -2914,8 +2914,13 @@ Return ONLY the raw JSON object. No markdown, no explanation.`
         //    Stripe silently keeps items in some cases, causing doubles on every save.
         //    Deleting the whole draft and recreating is simpler and always correct.
         //    The new ID gets written back to Airtable immediately after creation.
+        // Deposit invoices track their Stripe ID on their own dedicated field (see the
+        // write-back below) — look there, not at the standard Stripe Invoice ID field,
+        // or a re-saved deposit draft never gets found/deleted and piles up as an orphan.
         const existingStripeId = invoiceType === 'ea_rebate'
           ? (woRecord?.fields?.['EA Rebate Invoice Stripe ID'] || '').trim()
+          : invoiceType === 'deposit'
+          ? (woRecord?.fields?.['Deposit Invoice Stripe ID'] || '').trim()
           : (woRecord?.fields?.['Stripe Invoice ID'] || '').trim();
         let inv = null;
 
