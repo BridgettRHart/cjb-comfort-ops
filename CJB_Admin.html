@@ -3246,8 +3246,12 @@ function renderDetail(customer, props, wos, contacts) {
           // Deposit was collected — show button to send the final balance invoice
           invoiceBtn = `<button class="btn btn-green btn-sm" onclick="openFinalInvoiceModal('${wo.id}','${customer.id}')">Send Final Balance</button>`;
         } else if (hasDepositInvoice && !depositPaid && !terminalStatus) {
-          // Deposit invoice sent but not yet collected — works for any WO status
-          invoiceBtn = `<button class="btn btn-green btn-sm" onclick="openAdminPayModal('${wo.id}','deposit')">Collect Deposit</button>`;
+          // A deposit invoice exists but hasn't been paid yet — this covers both an
+          // unsent draft and one already emailed to the customer, and there's no
+          // reliable way to tell those apart here. Show both: edit/resend the draft,
+          // or collect payment on it (card/cash/check) if it's already out.
+          invoiceBtn = `<button class="btn btn-gray btn-sm" onclick="openDepositInvoiceModal('${wo.id}','${customer.id}')">Edit Deposit Draft</button> `
+                     + `<button class="btn btn-green btn-sm" onclick="openAdminPayModal('${wo.id}','deposit')">Collect Deposit</button>`;
         } else if (['Complete','Estimate Approved','Estimate Declined'].includes(status)) {
           const label = status === 'Estimate Declined' ? 'Service Call Invoice' : 'Create Invoice';
           invoiceBtn = hasDraftInvoice
@@ -3857,7 +3861,7 @@ function buildUnitTallyNote(jobs) {
   return `${jobs.length} units serviced (${breakdown}). Email or call for detailed job notes on each unit.`;
 }
 
-async function openInvoiceModal(workOrderId, customerId) {
+async function openInvoiceModal(workOrderId, customerId, invType = 'standard') {
   invoiceWOId   = workOrderId;
   invoiceCustId = customerId;
   liCount = 0;
@@ -3870,6 +3874,7 @@ async function openInvoiceModal(workOrderId, customerId) {
 
   document.getElementById('li-body').innerHTML    = '';
   document.getElementById('inv-notes').value      = '';
+  document.getElementById('inv-deposit-amt').value = '';
   document.getElementById('inv-total').textContent = '$0.00';
   document.getElementById('job-summary').innerHTML = '<div style="color:#aaa;font-size:13px;padding:8px 0;">Loading job details…</div>';
   document.getElementById('draft-btn').disabled   = true;
@@ -3894,7 +3899,10 @@ async function openInvoiceModal(workOrderId, customerId) {
 
   // Check if there's an existing Stripe draft for this work order
   const woForModal = currentWorkOrders.find(w => w.id === workOrderId);
-  let existingStripeId = (woForModal?.fields?.['Stripe Invoice ID'] || '').trim() || null;
+  // Deposit invoices track their Stripe ID on their own dedicated field so they don't
+  // collide with a standard/final-balance invoice on the same WO — look up the right one.
+  const stripeIdField = invType === 'deposit' ? 'Deposit Invoice Stripe ID' : 'Stripe Invoice ID';
+  let existingStripeId = (woForModal?.fields?.[stripeIdField] || '').trim() || null;
 
   try {
     // Always load products + job details (jobs shown in summary panel regardless)
@@ -3951,8 +3959,11 @@ async function openInvoiceModal(workOrderId, customerId) {
         }
         if (savedNotes) document.getElementById('inv-notes').value = savedNotes;
 
-        // Restore line items — unfold fractional quantities; route discount items to discount section
+        // Restore line items — unfold fractional quantities; route discount items to discount section.
+        // Deposit invoices always carry a single "Deposit" line — that belongs in the
+        // dedicated deposit-amount field, not the line-item list (which deposits ignore).
         let regularLines = 0;
+        let depositAmtRestored = false;
         for (const line of (draft.lines || [])) {
           const { name, qty, unitPrice } = unfoldLineItem(line.description, line.quantity, line.unitPrice);
           // Discount items: negative price or description starting with "Discount"
@@ -3964,10 +3975,16 @@ async function openInvoiceModal(workOrderId, customerId) {
             if (reason) document.getElementById('inv-discount-reason').value = reason;
             continue;
           }
+          if (invType === 'deposit') {
+            const amtEl = document.getElementById('inv-deposit-amt');
+            if (amtEl) amtEl.value = (unitPrice * (qty || 1)).toFixed(2);
+            depositAmtRestored = true;
+            continue;
+          }
           fillLineItem(name, qty, unitPrice, null);
           regularLines++;
         }
-        if (!regularLines) {
+        if (invType !== 'deposit' && !regularLines) {
           // Draft exists but has no lines — try to pre-fill from the approved Stripe Quote
           const sqIdFallback = (woForModal?.fields?.['Stripe Quote ID'] || '').trim();
           let filledFromQuote = false;
@@ -3989,7 +4006,9 @@ async function openInvoiceModal(workOrderId, customerId) {
       } else {
         // Draft no longer exists in Stripe — fall back to fresh invoice
         existingStripeId = null;
-        if (jobs.length > 0) {
+        if (invType === 'deposit') {
+          // Nothing to restore — leave the deposit amount field blank for re-entry.
+        } else if (jobs.length > 0) {
           addServiceCallItem(jobs, woForModal?.fields['Scheduled Date']);
           addLaborItem(jobs);
           for (const job of jobs) addPartsFromJob(job);
@@ -5565,7 +5584,7 @@ function handleInvTypeChange() {
 
 // Opens the invoice modal pre-configured for a final balance invoice
 async function openDepositInvoiceModal(workOrderId, customerId) {
-  await openInvoiceModal(workOrderId, customerId);
+  await openInvoiceModal(workOrderId, customerId, 'deposit');
   // Lock to deposit type — hide the selector, keep the amount field visible
   const typeSelect = document.getElementById('inv-type-select');
   if (typeSelect) { typeSelect.value = 'deposit'; typeSelect.style.display = 'none'; }
@@ -5598,9 +5617,10 @@ async function openDepositInvoiceModal(workOrderId, customerId) {
     // Customer pays the gross minus EA rebates; deposit is that net × deposit %
     const custShare  = Math.max(0, grossTotal - totalRebate);
     const depositAmt = Math.round(custShare * depositPct / 100 * 100) / 100;
-    // Pre-fill the deposit amount
+    // Pre-fill the deposit amount — but only for a brand-new deposit invoice. If an
+    // existing draft was just restored (edit flow), its saved amount already won.
     const amtEl = document.getElementById('inv-deposit-amt');
-    if (amtEl && depositAmt > 0) amtEl.value = depositAmt.toFixed(2);
+    if (amtEl && !amtEl.value && depositAmt > 0) amtEl.value = depositAmt.toFixed(2);
     // Show an EA context banner above the deposit field
     const depositRow = document.getElementById('inv-deposit-row');
     if (depositRow && ef['EA Project Number']) {
