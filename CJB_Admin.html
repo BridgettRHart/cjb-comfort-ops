@@ -5712,8 +5712,11 @@ async function openFinalInvoiceModal(workOrderId, customerId) {
       if (depStripeId) {
         const dRes  = await fetch(`${PROXY}/invoice/${encodeURIComponent(depStripeId)}`);
         const dData = dRes.ok ? await dRes.json() : null;
-        // Deposit invoice has one positive line — sum it for the paid amount
-        depAmount = (dData?.lines || []).reduce((s, l) => s + Math.max(0, (l.unitPrice || 0) * (l.quantity || 1)), 0);
+        // Deposit invoices show the full estimate's lines plus a balancing credit so the
+        // invoice nets to just the deposit — use the invoice's own net total, not a sum of
+        // its (now full-price) positive lines, or this would double-count the undeposited
+        // balance and credit too much against the final invoice.
+        depAmount = (dData?.amount_due || 0) / 100;
         if (dData?.paid_at) depPaidAt = dData.paid_at;
       }
       // Fallback: look through linked Airtable Invoice records for one typed "Deposit"

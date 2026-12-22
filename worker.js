@@ -2916,11 +2916,23 @@ Return ONLY the raw JSON object. No markdown, no explanation.`
 
         if (!customerId) throw new Error('customerId is required');
 
-        // For deposit invoices, override line items with a single deposit line
+        // For deposit invoices, keep the real estimate line items (so the customer can see
+        // what the deposit is against) and add a single balancing credit line so the
+        // invoice's net total still equals only the deposit being collected now — the rest
+        // stays due on the final invoice. Falls back to a flat "Deposit" line when no
+        // estimate lines were passed, or when the deposit isn't actually less than them.
         let lineItems = body.lineItems || [];
         if (invoiceType === 'deposit') {
           if (!depositAmount || depositAmount <= 0) throw new Error('depositAmount is required for deposit invoices');
-          lineItems = [{ productName: 'Deposit', quantity: 1, unitPrice: depositAmount }];
+          if (lineItems.length) {
+            const estimateSubtotal = lineItems.reduce((s, li) => s + ((li.unitPrice || 0) * (li.quantity || 1)), 0);
+            const balanceNotDueYet = Math.round((estimateSubtotal - depositAmount) * 100) / 100;
+            lineItems = balanceNotDueYet > 0.004
+              ? [...lineItems, { productName: 'Balance due upon completion', quantity: 1, unitPrice: -balanceNotDueYet }]
+              : [{ productName: 'Deposit', quantity: 1, unitPrice: depositAmount }];
+          } else {
+            lineItems = [{ productName: 'Deposit', quantity: 1, unitPrice: depositAmount }];
+          }
         }
         if (!lineItems?.length) throw new Error('At least one line item is required');
 
@@ -2950,6 +2962,24 @@ Return ONLY the raw JSON object. No markdown, no explanation.`
           woRecord = await airtableGetById('Work Orders', workOrderId);
         }
 
+        // For deposit invoices, carry over the EA (Efficiency Arizona) disclosure from the
+        // linked estimate (Stripe Quote) — it lives only on the quote's description/footer
+        // and is never generated fresh for an invoice, so it has to be copied over here or
+        // it's lost. Quotes split it across description (project/equipment identity, ≤500
+        // chars) and footer (financial breakdown + signature, ≤5000 chars) — mirrored below.
+        let quoteDescription = '';
+        let quoteFooter      = '';
+        if (invoiceType === 'deposit') {
+          const linkedQuoteId = (woRecord?.fields?.['Stripe Quote ID'] || '').trim();
+          if (linkedQuoteId) {
+            try {
+              const linkedQuote = await stripeGet(STRIPE_KEY, `/v1/quotes/${linkedQuoteId}`);
+              quoteDescription = linkedQuote.description || '';
+              quoteFooter       = linkedQuote.footer      || '';
+            } catch (e) { /* best effort — invoice still gets created without the disclosure */ }
+          }
+        }
+
         // 3. Find or create Stripe customer
         let stripeCustId;
         const srchRes  = await fetch(
@@ -2977,6 +3007,7 @@ Return ONLY the raw JSON object. No markdown, no explanation.`
           .filter(Boolean).join(', ');
         const descParts   = [];
         if (svcAddr) descParts.push(`Service Address: ${svcAddr}`);
+        if (quoteDescription) descParts.push(quoteDescription);
         if (notes)   descParts.push(notes);
         const fullDesc    = descParts.join('\n\n').slice(0, 500);
         const isCommercial = (custRec.fields['Type'] || '').toLowerCase() === 'commercial';
@@ -3047,7 +3078,8 @@ Return ONLY the raw JSON object. No markdown, no explanation.`
           collection_method: 'send_invoice',
           days_until_due:    isCommercial ? '30' : '0'
         };
-        if (fullDesc) invParams.description              = fullDesc;
+        if (fullDesc)     invParams.description = fullDesc;
+        if (quoteFooter)  invParams.footer       = quoteFooter.slice(0, 5000);
         if (woName)   invParams['metadata[work_order]'] = woName;
         // Tag invoice type so the paid webhook knows what to do
         invParams['metadata[invoice_type]'] = invoiceType;
