@@ -1771,6 +1771,101 @@ Return ONLY the raw JSON object. No markdown, no explanation.`
           }
         }
 
+        // ── charge.refunded: sync partial/full refunds back to Airtable ──────
+        // Stripe sends amount_refunded as a running total on the charge, so
+        // redelivering this event (or several partial refunds in a row) is safe
+        // to re-process — we always write the current total, never add to it.
+        if (event.type === 'charge.refunded') {
+          const charge          = event.data.object;
+          const STRIPE_KEY      = env.STRIPE_SECRET_KEY;
+          const stripeInvoiceId = charge.invoice || null;
+          const refundDate      = new Date().toISOString().split('T')[0];
+          const amountRefunded  = (charge.amount_refunded || 0) / 100;
+          const chargeAmount    = (charge.amount || 0) / 100;
+          const fullyRefunded   = charge.refunded === true || amountRefunded >= chargeAmount - 0.005;
+          const latestRefund    = (charge.refunds?.data || [])[0] || null; // most recent first
+
+          if (stripeInvoiceId && amountRefunded > 0) {
+            // Find the Work Order the same way invoice.paid does above
+            let refWo = null;
+            const refMetaWoId = charge.metadata?.airtable_wo_id || charge.metadata?.work_order_airtable_id || '';
+            if (refMetaWoId) {
+              try { refWo = await airtableGetById('Work Orders', refMetaWoId); } catch(e) { refWo = null; }
+            }
+            if (!refWo) {
+              const refWoData = await airtableGet('Work Orders', `{Stripe Invoice ID}="${stripeInvoiceId}"`);
+              refWo = (refWoData.records || [])[0] || null;
+            }
+
+            // Find the matching Invoice record — prefer an exact Stripe Invoice ID match
+            // among the WO's linked invoices (a WO can have more than one, e.g. deposit + final).
+            let refAtInv = null;
+            if (refWo) {
+              const refLinkedInvIds = refWo.fields['Invoice'] || [];
+              for (const invId of refLinkedInvIds) {
+                try {
+                  const candidate = await airtableGetById('Invoices', invId);
+                  if (candidate.fields['Stripe Invoice ID'] === stripeInvoiceId) { refAtInv = candidate; break; }
+                } catch(e) { /* skip */ }
+              }
+            }
+            // Fallback: search Invoices directly if the WO link didn't turn one up
+            if (!refAtInv) {
+              const refInvSearch = await airtableGet('Invoices', `{Stripe Invoice ID}="${stripeInvoiceId}"`);
+              refAtInv = refInvSearch.records?.[0] || null;
+            }
+
+            // Best-effort: pull the original processing fee for the note. Stripe never
+            // returns this fee on refund, and there's no field anywhere to track it
+            // structurally today, so it just goes in the note as context.
+            let feeNote = '';
+            try {
+              if (charge.balance_transaction && STRIPE_KEY) {
+                const btId = typeof charge.balance_transaction === 'string' ? charge.balance_transaction : charge.balance_transaction.id;
+                const bt   = await stripeGet(STRIPE_KEY, `/v1/balance_transactions/${btId}`);
+                if (typeof bt.fee === 'number') feeNote = ` · original processing fee $${(bt.fee / 100).toFixed(2)} not returned by Stripe`;
+              }
+            } catch(e) { /* non-fatal — note still gets written without the fee */ }
+
+            const refundLabel = fullyRefunded ? 'Full refund' : 'Partial refund';
+            const noteMarker  = `[Refund ${latestRefund?.id || charge.id + '-' + charge.amount_refunded}]`;
+            const noteLine    = `\n${noteMarker} ${refundLabel}: $${amountRefunded.toFixed(2)} of $${chargeAmount.toFixed(2)} on ${refundDate}${feeNote}`;
+
+            if (refAtInv) {
+              // New fields — only written if they already exist on the Invoices table.
+              // If Bridgett hasn't added them yet, this 422s and we fall back to just the note.
+              try {
+                await airtablePatch('Invoices', refAtInv.id, {
+                  'Amount Refunded': amountRefunded,
+                  'Refund Status':   fullyRefunded ? 'Full' : 'Partial',
+                  'Refunded Date':   refundDate,
+                });
+              } catch(e) { /* fields likely don't exist yet — note below still records it */ }
+
+              // Append the note once per refund — guards against Stripe redelivering the event
+              const existingInvNotes = refAtInv.fields['Internal Notes'] || '';
+              if (!existingInvNotes.includes(noteMarker)) {
+                await airtablePatch('Invoices', refAtInv.id, { 'Internal Notes': (existingInvNotes + noteLine).trim() }).catch(() => {});
+              }
+            }
+
+            if (refWo) {
+              // Only flip Deposit Paid back off for deposit invoices, and only once the
+              // refund covers the full amount (several partials adding up to the full
+              // deposit will also trip fullyRefunded, since amount_refunded is cumulative).
+              const isDepositInvoice = refAtInv ? (refAtInv.fields['Invoice Type'] === 'Deposit') : false;
+              if (isDepositInvoice && fullyRefunded && refWo.fields['Deposit Paid']) {
+                await airtablePatch('Work Orders', refWo.id, { 'Deposit Paid': false }).catch(() => {});
+              }
+
+              const existingWoNotes = refWo.fields['Internal Notes'] || '';
+              if (!existingWoNotes.includes(noteMarker)) {
+                await airtablePatch('Work Orders', refWo.id, { 'Internal Notes': (existingWoNotes + noteLine).trim() }).catch(() => {});
+              }
+            }
+          }
+        }
+
         return new Response('ok', { status: 200 });
       } catch (err) {
         console.error('Stripe webhook error:', err.message);
